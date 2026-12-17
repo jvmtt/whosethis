@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>De quem é essa?</title>
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;800&display=swap" rel="stylesheet">
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <style>
 :root{--bg:#2231c9;--ink:#fff7e8;--pink:#ff4f9a;--sun:#ffd23f;--dark:#14153a}
 *{box-sizing:border-box}
@@ -29,9 +29,11 @@ button:focus-visible,input:focus-visible{outline:4px solid var(--pink)}
 <main id="app"></main>
 <script>
 const CLIENT_ID = '093cb9f2a24a47ea93af4e9c40d841a1';
-const RODADAS = 10;
+let RODADAS = 10;  // valor inicial, dá pra mudar na sala
 const REDIRECT = location.origin + location.pathname;
 const SCOPES = 'user-top-read streaming user-read-email user-read-private user-modify-playback-state';
+const BROKER = 'wss://broker.emqx.io:8084/mqtt';  // servidor público que repassa as mensagens
+const canal = sala => 'whosethis-jvmtt/' + sala;
 const app = document.getElementById('app');
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const tela = html => app.innerHTML = `<h1>De quem é essa?</h1>${html}`;
@@ -91,7 +93,7 @@ const tocar = uri => api('/me/player/play?device_id=' + device, { method: 'PUT',
 
 /* ---------- anfitrião ---------- */
 const jogadores = {};   // id -> {nome, pontos, musicas, conn, voto}
-let deck = [], rodada = 0, atual, device, player, fase = 'lobby', codigo;
+let deck = [], rodada = 0, atual, device, player, fase = 'lobby', codigo, esperados = [];
 
 async function iniciarHost() {
   tela('<p>Carregando suas músicas...</p>');
@@ -99,8 +101,12 @@ async function iniciarHost() {
   jogadores.host = { nome: me.display_name || 'Anfitrião', pontos: 0, musicas: await minhasMusicas() };
   criarPlayer(lobby, msg => tela(`<p>O som não iniciou: ${esc(msg)}</p>`));
   codigo = Math.random().toString(36).slice(2, 6).toUpperCase();
-  const peer = new Peer('dqe-' + codigo);
-  peer.on('connection', conn => conn.on('data', m => receber(conn, m)));
+  const rede = mqtt.connect(BROKER);
+  rede.on('connect', () => rede.subscribe(canal(codigo) + '/host', { qos: 1 }));
+  rede.on('message', (_, dados) => {
+    const { id, ...m } = JSON.parse(dados);
+    receber({ peer: id, send: msg => rede.publish(`${canal(codigo)}/g/${id}`, JSON.stringify(msg), { qos: 1 }) }, m);
+  });
 }
 function receber(conn, m) {
   if (m.tipo === 'entrar') {
@@ -109,7 +115,7 @@ function receber(conn, m) {
     if (fase === 'lobby' && device) lobby();
   }
   if (m.tipo === 'voto' && fase === 'voto' && jogadores[conn.peer]) {
-    jogadores[conn.peer].voto = m.id; placarVotos();
+    jogadores[conn.peer].voto = m.id_voto; placarVotos();
   }
 }
 const enviar = msg => Object.values(jogadores).forEach(j => j.conn?.send(msg));
@@ -117,7 +123,9 @@ const enviar = msg => Object.values(jogadores).forEach(j => j.conn?.send(msg));
 function lobby() {
   tela(`<p>Entrem pelo celular neste link:</p><p>${esc(REDIRECT)}?room=${codigo}</p><div class="code">${codigo}</div>
     <p>${Object.values(jogadores).map(j => esc(j.nome) + (j.musicas.length ? ' 🎵' : '')).join('<br>')}</p>
+    <p>Quantas rodadas?</p><input id="qt" type="number" min="1" value="${RODADAS}">
     <button id="go">Começar</button>`);
+  qt.oninput = () => RODADAS = Math.max(1, parseInt(qt.value) || 1);
   go.onclick = () => {
     player.activateElement();
     const mapa = new Map();
@@ -145,29 +153,37 @@ const opcoes = () => Object.entries(jogadores).filter(([, j]) => j.musicas.lengt
 async function proxima() {
   atual = deck[rodada++]; fase = 'voto';
   Object.values(jogadores).forEach(j => delete j.voto);
-  enviar({ tipo: 'votar', opcoes: opcoes(), uri: atual.uri });
-  tela(`<p>Música ${rodada} de ${deck.length}</p><div class="disco"><b>?</b></div><p id="n"></p>
+  esperados = Object.keys(jogadores);
+  enviar({ tipo: 'votar', opcoes: opcoes(), uri: atual.uri, musica: `${atual.nome}, de ${atual.artista}` });
+  tela(`<p>Música ${rodada} de ${deck.length}</p><div class="disco"><b>?</b></div><h2>${esc(atual.nome)}</h2><p>${esc(atual.artista)}</p><p id="n"></p>
     <p>Seu palpite:</p><div id="ops"></div><button id="rev" class="alt">Revelar</button>`);
-  botoes(ops, opcoes(), id => jogadores.host.voto = id);
+  botoes(ops, opcoes(), id => { jogadores.host.voto = id; placarVotos(); });
   rev.onclick = revelar;
   placarVotos();
   await tocar(atual.uri);
 }
+// tela de resultado, igual no PC e nos celulares
+const resultado = r => `<div class="disco parado"><b>!</b></div><h2>${esc(r.donos)}</h2><p>${esc(r.musica)}</p>
+  <p>${r.placar.map(([nome, pontos]) => `${esc(nome)}: ${+pontos}`).join('<br>')}</p>`;
 function placarVotos() {
-  const convidados = Object.values(jogadores).filter(j => j.conn);
-  n.textContent = `${convidados.filter(j => j.voto).length} de ${convidados.length} celulares votaram`;
+  const votaram = esperados.filter(id => jogadores[id].voto).length;
+  n.textContent = `${votaram} de ${esperados.length} votaram`;
+  if (votaram === esperados.length) revelar();
 }
 function revelar() {
+  if (fase !== 'voto') return;
   fase = 'revelar'; player.pause();
   for (const [id, j] of Object.entries(jogadores))
     if (!atual.donos.includes(id) && atual.donos.includes(j.voto)) j.pontos++;
-  const donos = atual.donos.map(id => jogadores[id].nome).join(' e ');
-  const placar = Object.values(jogadores).sort((a, b) => b.pontos - a.pontos).map(j => `${esc(j.nome)}: ${j.pontos}`).join('<br>');
+  const r = {
+    donos: atual.donos.map(id => jogadores[id].nome).join(' e '),
+    musica: `${atual.nome}, de ${atual.artista}`,
+    placar: Object.values(jogadores).sort((a, b) => b.pontos - a.pontos).map(j => [j.nome, j.pontos])
+  };
   const fim = rodada >= deck.length;
-  tela(`<div class="disco parado"><b>!</b></div><h2>${esc(donos)}</h2><p>${esc(atual.nome)}, de ${esc(atual.artista)}</p>
-    <p>${placar}</p><button id="prox">${fim ? 'Jogar de novo' : 'Próxima música'}</button>`);
-  prox.onclick = () => { player.activateElement(); if (fim) { fase = 'lobby'; lobby(); } else proxima(); };
-  enviar({ tipo: 'espera' });
+  tela(resultado(r) + `<button id="prox">${fim ? 'Jogar de novo' : 'Próxima música'}</button>`);
+  prox.onclick = () => { player.activateElement(); if (fim) { fase = 'lobby'; enviar({ tipo: 'espera' }); lobby(); } else proxima(); };
+  enviar({ tipo: 'resultado', ...r });
 }
 function botoes(el, lista, escolher) {
   for (const o of lista) {
@@ -193,19 +209,25 @@ function entrar(musicas) {
 function conectar(musicas) {
   const nome = sessionStorage.nome || 'Sem nome';
   tela('<p>Conectando...</p>');
-  const peer = new Peer();
-  peer.on('open', () => {
-    const c = peer.connect('dqe-' + sessionStorage.room, { reliable: true });
-    c.on('open', () => c.send({ tipo: 'entrar', nome, musicas }));
-    c.on('data', m => {
-      if (m.tipo === 'espera') { player?.pause(); return tela(`<p>${esc(nome)}, olhe para a tela principal.</p>`); }
-      tela('<p>De quem é?</p><div id="ops"></div>');
-      botoes(ops, m.opcoes, id => c.send({ tipo: 'voto', id }));
-      if (device) tocar(m.uri).catch(e => app.insertAdjacentHTML('beforeend', `<p>${esc(e.message)}</p>`));
-    });
-    c.on('close', () => tela('<p>A sala fechou. Peça o link novo.</p>'));
+  const id = Math.random().toString(36).slice(2, 10), base = canal(sessionStorage.room);
+  const rede = mqtt.connect(BROKER);
+  const enviarHost = m => rede.publish(base + '/host', JSON.stringify({ id, ...m }), { qos: 1 });
+  let entrou = false, pediu = false;
+  const espera = setTimeout(() => {
+    if (!entrou) tela('<p>A sala não respondeu. Confira se o código é o que está na tela agora e recarregue.</p>');
+  }, 12000);
+  rede.on('connect', () => rede.subscribe(`${base}/g/${id}`, { qos: 1 }, () => {
+    if (!pediu) { pediu = true; enviarHost({ tipo: 'entrar', nome, musicas }); }
+  }));
+  rede.on('message', (_, dados) => {
+    const m = JSON.parse(dados);
+    entrou = true; clearTimeout(espera);
+    if (m.tipo === 'espera') { player?.pause(); return tela(`<p>${esc(nome)}, olhe para a tela principal.</p>`); }
+    if (m.tipo === 'resultado') { player?.pause(); return tela(resultado(m)); }
+    tela(`<h2>${esc(m.musica)}</h2><p>De quem é?</p><div id="ops"></div>`);
+    botoes(ops, m.opcoes, voto => enviarHost({ tipo: 'voto', id_voto: voto }));
+    if (device) tocar(m.uri).catch(e => app.insertAdjacentHTML('beforeend', `<p>${esc(e.message)}</p>`));
   });
-  peer.on('error', () => tela('<p>Não achei a sala. Confira o código e recarregue.</p>'));
 }
 
 /* ---------- início ---------- */
