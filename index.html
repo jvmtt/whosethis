@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>De quem é essa?</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;800&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+:root{--bg:#2231c9;--ink:#fff7e8;--pink:#ff4f9a;--sun:#ffd23f;--dark:#14153a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:18px 'Bricolage Grotesque',sans-serif;text-align:center;min-height:100vh}
+main{max-width:520px;margin:auto;padding:24px 16px}
+h1{font-size:clamp(40px,11vw,68px);line-height:.95;margin:8px 0 20px}
+button,input{font:inherit;font-weight:800;border-radius:14px;border:3px solid var(--dark);padding:14px;width:100%;margin:6px 0}
+button{background:var(--sun);color:var(--dark);box-shadow:0 4px 0 var(--dark);cursor:pointer}
+button.alt{background:var(--ink)}
+button.sel{background:var(--pink)}
+button:focus-visible,input:focus-visible{outline:4px solid var(--pink)}
+.disco{width:210px;aspect-ratio:1;border-radius:50%;margin:16px auto;background:repeating-radial-gradient(var(--dark) 0 5px,#2b2c5e 6px 7px);display:grid;place-items:center;animation:g 3s linear infinite}
+.disco b{width:84px;height:84px;border-radius:50%;background:var(--pink);display:grid;place-items:center;font-size:44px}
+.disco.parado{animation:none}
+@keyframes g{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.disco{animation:none}}
+.code{font-size:56px;font-weight:800;letter-spacing:6px;color:var(--sun)}
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script>
+const CLIENT_ID = 'COLE_SEU_CLIENT_ID_AQUI';
+const RODADAS = 10;
+const REDIRECT = location.origin + location.pathname;
+const SCOPES = 'user-top-read streaming user-read-email user-read-private user-modify-playback-state';
+const app = document.getElementById('app');
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const tela = html => app.innerHTML = `<h1>De quem é essa?</h1>${html}`;
+const q = new URLSearchParams(location.search);
+if (q.get('room')) sessionStorage.room = q.get('room').toUpperCase();
+
+/* ---------- login no Spotify (PKCE, sem servidor) ---------- */
+async function login() {
+  const v = [...crypto.getRandomValues(new Uint8Array(48))].map(b => b.toString(16).padStart(2,'0')).join('');
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v));
+  const challenge = btoa(String.fromCharCode(...new Uint8Array(hash))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
+  sessionStorage.verifier = v;
+  location.href = 'https://accounts.spotify.com/authorize?' + new URLSearchParams({
+    client_id: CLIENT_ID, response_type: 'code', redirect_uri: REDIRECT, scope: SCOPES,
+    code_challenge_method: 'S256', code_challenge: challenge, show_dialog: 'true' });
+}
+let token;
+async function pedirToken(dados) {
+  const r = await fetch('https://accounts.spotify.com/api/token', { method: 'POST',
+    body: new URLSearchParams({ client_id: CLIENT_ID, ...dados }) });
+  if (!r.ok) throw Error('Login falhou. Recarregue e entre de novo.');
+  const t = await r.json();
+  token = { ...t, refresh: t.refresh_token || token?.refresh, vence: Date.now() + (t.expires_in - 60) * 1000 };
+}
+async function api(path, opt = {}) {
+  if (Date.now() > token.vence) await pedirToken({ grant_type: 'refresh_token', refresh_token: token.refresh });
+  const r = await fetch('https://api.spotify.com/v1' + path, { ...opt,
+    headers: { Authorization: 'Bearer ' + token.access_token } });
+  if (!r.ok) throw Error(r.status === 403 ? 'Spotify recusou. Essa conta está na lista de usuários do app?' : 'Erro do Spotify ' + r.status);
+  const txt = await r.text();
+  try { return JSON.parse(txt); } catch { return null; }
+}
+const minhasMusicas = async () => (await api('/me/top/tracks?limit=30&time_range=medium_term'))
+  .items.map(t => ({ uri: t.uri, nome: t.name, artista: t.artists.map(a => a.name).join(', ') }));
+
+/* ---------- anfitrião ---------- */
+const jogadores = {};   // id -> {nome, pontos, musicas, conn, voto}
+let deck = [], rodada = 0, atual, device, player, fase = 'lobby', codigo;
+
+async function iniciarHost() {
+  tela('<p>Carregando suas músicas...</p>');
+  const me = await api('/me');
+  jogadores.host = { nome: me.display_name || 'Anfitrião', pontos: 0, musicas: await minhasMusicas() };
+  window.onSpotifyWebPlaybackSDKReady = () => {
+    player = new Spotify.Player({ name: 'De quem é essa?', getOAuthToken: async cb => { await api('/me'); cb(token.access_token); } });
+    player.addListener('ready', e => { device = e.device_id; lobby(); });
+    player.addListener('account_error', () => tela('<p>O anfitrião precisa ter Spotify Premium.</p>'));
+    player.connect();
+  };
+  const s = document.createElement('script');
+  s.src = 'https://sdk.scdn.co/spotify-player.js';
+  document.body.append(s);
+  codigo = Math.random().toString(36).slice(2, 6).toUpperCase();
+  const peer = new Peer('dqe-' + codigo);
+  peer.on('connection', conn => conn.on('data', m => receber(conn, m)));
+}
+function receber(conn, m) {
+  if (m.tipo === 'entrar') {
+    jogadores[conn.peer] = { nome: m.nome.slice(0, 20), pontos: 0, musicas: m.musicas || [], conn };
+    conn.send({ tipo: 'espera' });
+    if (fase === 'lobby' && device) lobby();
+  }
+  if (m.tipo === 'voto' && fase === 'voto' && jogadores[conn.peer]) {
+    jogadores[conn.peer].voto = m.id; placarVotos();
+  }
+}
+const enviar = msg => Object.values(jogadores).forEach(j => j.conn?.send(msg));
+
+function lobby() {
+  tela(`<p>Entrem pelo celular neste link:</p><p>${esc(REDIRECT)}?room=${codigo}</p><div class="code">${codigo}</div>
+    <p>${Object.values(jogadores).map(j => esc(j.nome) + (j.musicas.length ? ' 🎵' : '')).join('<br>')}</p>
+    <button id="go">Começar</button>`);
+  go.onclick = () => {
+    player.activateElement();
+    const mapa = new Map();
+    for (const [id, j] of Object.entries(jogadores)) for (const m of j.musicas) {
+      if (!mapa.has(m.uri)) mapa.set(m.uri, { ...m, donos: [] });
+      mapa.get(m.uri).donos.push(id);
+    }
+    // sorteia o dono primeiro, para ninguém dominar o jogo
+    const todas = [...mapa.values()], donos = [...new Set(todas.flatMap(m => m.donos))];
+    deck = [];
+    while (deck.length < RODADAS && todas.length) {
+      const d = donos[deck.length % donos.length];
+      const op = todas.filter(m => m.donos.includes(d));
+      const pool = op.length ? op : todas;
+      const m = pool[Math.random() * pool.length | 0];
+      deck.push(todas.splice(todas.indexOf(m), 1)[0]);
+    }
+    deck.sort(() => Math.random() - .5);
+    rodada = 0; Object.values(jogadores).forEach(j => j.pontos = 0);
+    proxima();
+  };
+}
+const opcoes = () => Object.entries(jogadores).filter(([, j]) => j.musicas.length).map(([id, j]) => ({ id, nome: j.nome }));
+
+async function proxima() {
+  atual = deck[rodada++]; fase = 'voto';
+  Object.values(jogadores).forEach(j => delete j.voto);
+  enviar({ tipo: 'votar', opcoes: opcoes() });
+  tela(`<p>Música ${rodada} de ${deck.length}</p><div class="disco"><b>?</b></div><p id="n"></p>
+    <p>Seu palpite:</p><div id="ops"></div><button id="rev" class="alt">Revelar</button>`);
+  botoes(ops, opcoes(), id => jogadores.host.voto = id);
+  rev.onclick = revelar;
+  placarVotos();
+  await api('/me/player/play?device_id=' + device, { method: 'PUT', body: JSON.stringify({ uris: [atual.uri], position_ms: 30000 }) });
+}
+function placarVotos() {
+  const convidados = Object.values(jogadores).filter(j => j.conn);
+  n.textContent = `${convidados.filter(j => j.voto).length} de ${convidados.length} celulares votaram`;
+}
+function revelar() {
+  fase = 'revelar'; player.pause();
+  for (const [id, j] of Object.entries(jogadores))
+    if (!atual.donos.includes(id) && atual.donos.includes(j.voto)) j.pontos++;
+  const donos = atual.donos.map(id => jogadores[id].nome).join(' e ');
+  const placar = Object.values(jogadores).sort((a, b) => b.pontos - a.pontos).map(j => `${esc(j.nome)}: ${j.pontos}`).join('<br>');
+  const fim = rodada >= deck.length;
+  tela(`<div class="disco parado"><b>!</b></div><h2>${esc(donos)}</h2><p>${esc(atual.nome)}, de ${esc(atual.artista)}</p>
+    <p>${placar}</p><button id="prox">${fim ? 'Jogar de novo' : 'Próxima música'}</button>`);
+  prox.onclick = () => { player.activateElement(); if (fim) { fase = 'lobby'; lobby(); } else proxima(); };
+  enviar({ tipo: 'espera' });
+}
+function botoes(el, lista, escolher) {
+  for (const o of lista) {
+    const b = document.createElement('button');
+    b.className = 'alt'; b.textContent = o.nome;
+    b.onclick = () => { [...el.children].forEach(x => x.className = 'alt'); b.className = 'sel'; escolher(o.id); };
+    el.append(b);
+  }
+}
+
+/* ---------- convidado (celular) ---------- */
+function entrar(musicas) {
+  const nome = sessionStorage.nome || 'Sem nome';
+  tela('<p>Conectando...</p>');
+  const peer = new Peer();
+  peer.on('open', () => {
+    const c = peer.connect('dqe-' + sessionStorage.room, { reliable: true });
+    c.on('open', () => c.send({ tipo: 'entrar', nome, musicas }));
+    c.on('data', m => {
+      if (m.tipo === 'espera') return tela(`<p>${esc(nome)}, olhe para a tela principal.</p>`);
+      tela('<p>De quem é?</p><div id="ops"></div>');
+      botoes(ops, m.opcoes, id => c.send({ tipo: 'voto', id }));
+    });
+    c.on('close', () => tela('<p>A sala fechou. Peça o link novo.</p>'));
+  });
+  peer.on('error', () => tela('<p>Não achei a sala. Confira o código e recarregue.</p>'));
+}
+
+/* ---------- início ---------- */
+(async () => {
+  const code = q.get('code'), sala = sessionStorage.room;
+  if (code) {
+    history.replaceState(null, '', REDIRECT);
+    await pedirToken({ grant_type: 'authorization_code', code, redirect_uri: REDIRECT, code_verifier: sessionStorage.verifier });
+    return sala ? entrar(await minhasMusicas()) : iniciarHost();
+  }
+  if (sala) {
+    tela(`<input id="nm" placeholder="Seu nome" maxlength="20"><button id="sp">Entrar com Spotify</button><button id="so" class="alt">Só dar palpites</button>`);
+    sp.onclick = () => { sessionStorage.nome = nm.value; login(); };
+    so.onclick = () => { sessionStorage.nome = nm.value; entrar([]); };
+  } else {
+    tela('<div class="disco"><b>?</b></div><p>Toca uma música. Vocês descobrem de quem ela é.</p><button id="cr">Criar sala com Spotify</button>');
+    cr.onclick = login;
+  }
+})().catch(e => tela(`<p>${esc(e.message)}</p>`));
+</script>
+</body>
+</html>
