@@ -102,6 +102,18 @@ function criarPlayer(aoPronto, aoFalhar) {
 }
 const tocar = uri => api('/me/player/play?device_id=' + device, { method: 'PUT', body: JSON.stringify({ uris: [uri], position_ms: 30000 }) });
 
+/* ---------- cronômetro ---------- */
+const TEMPO = 7, PAUSA = 3;  // segundos para votar e para ver o resultado
+let relogio, autoProxima;
+function contar(el, s, aoZerar) {
+  clearInterval(relogio);
+  el.textContent = s;
+  relogio = setInterval(() => {
+    el.textContent = --s;
+    if (s <= 0) { clearInterval(relogio); aoZerar?.(); }
+  }, 1000);
+}
+
 /* ---------- anfitrião ---------- */
 const jogadores = {};   // id -> {nome, pontos, musicas, conn, voto}
 let deck = [], rodada = 0, atual, device, player, fase = 'lobby', codigo, esperados = [];
@@ -165,13 +177,15 @@ async function proxima() {
   atual = deck[rodada++]; fase = 'voto';
   Object.values(jogadores).forEach(j => delete j.voto);
   esperados = Object.keys(jogadores);
-  enviar({ tipo: 'votar', opcoes: opcoes(), uri: atual.uri, musica: `${atual.nome}, de ${atual.artista}` });
-  tela(`<p>Música ${rodada} de ${deck.length}</p><div class="disco"><b>?</b></div><h2>${esc(atual.nome)}</h2><p>${esc(atual.artista)}</p><p id="n"></p>
+  enviar({ tipo: 'votar', opcoes: opcoes(), uri: atual.uri, tempo: TEMPO });
+  tela(`<p>Música ${rodada} de ${deck.length}</p><div class="disco"><b>?</b></div><div class="code" id="tempo">${TEMPO}</div><p id="n"></p>
     <p>Seu palpite:</p><div id="ops"></div><button id="rev" class="alt">Revelar</button>`);
   botoes(ops, opcoes(), id => { jogadores.host.voto = id; placarVotos(); });
   rev.onclick = revelar;
   placarVotos();
-  await tocar(atual.uri);
+  const minha = rodada;
+  await tocar(atual.uri).catch(e => app.insertAdjacentHTML('beforeend', `<p>${esc(e.message)}</p>`));
+  if (fase === 'voto' && rodada === minha) contar(tempo, TEMPO, revelar);
 }
 // tela de resultado, igual no PC e nos celulares
 const resultado = r => `<div class="disco parado"><b>!</b></div><h2>${esc(r.donos)}</h2><p>${esc(r.musica)}</p>
@@ -183,7 +197,7 @@ function placarVotos() {
 }
 function revelar() {
   if (fase !== 'voto') return;
-  fase = 'revelar'; player.pause();
+  fase = 'revelar'; clearInterval(relogio); player.pause();
   for (const [id, j] of Object.entries(jogadores))
     if (atual.donos.includes(j.voto)) j.pontos++;
   const r = {
@@ -193,8 +207,9 @@ function revelar() {
   };
   const fim = rodada >= deck.length;
   tela(resultado(r) + `<button id="prox">${fim ? 'Jogar de novo' : 'Próxima música'}</button>`);
-  prox.onclick = () => { player.activateElement(); if (fim) { fase = 'lobby'; enviar({ tipo: 'espera' }); lobby(); } else proxima(); };
+  prox.onclick = () => { clearTimeout(autoProxima); player.activateElement(); if (fim) { fase = 'lobby'; enviar({ tipo: 'espera' }); lobby(); } else proxima(); };
   enviar({ tipo: 'resultado', ...r });
+  if (!fim) autoProxima = setTimeout(proxima, PAUSA * 1000);
 }
 function botoes(el, lista, escolher) {
   for (const o of lista) {
@@ -232,10 +247,11 @@ function conectar(musicas) {
   }));
   rede.on('message', (_, dados) => {
     const m = JSON.parse(dados);
-    entrou = true; clearTimeout(espera);
+    entrou = true; clearTimeout(espera); clearInterval(relogio);
     if (m.tipo === 'espera') { player?.pause(); return tela(`<p>${esc(nome)}, olhe para a tela principal.</p>`); }
     if (m.tipo === 'resultado') { player?.pause(); return tela(resultado(m)); }
-    tela(`<h2>${esc(m.musica)}</h2><p>De quem é?</p><div id="ops"></div>`);
+    tela('<div class="code" id="tempo"></div><p>De quem é?</p><div id="ops"></div>');
+    contar(tempo, +m.tempo);
     botoes(ops, m.opcoes, voto => enviarHost({ tipo: 'voto', id_voto: voto }));
     if (device) tocar(m.uri).catch(e => app.insertAdjacentHTML('beforeend', `<p>${esc(e.message)}</p>`));
   });
