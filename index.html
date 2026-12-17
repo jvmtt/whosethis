@@ -27,6 +27,10 @@ button:focus-visible,input:focus-visible{outline:4px solid var(--pink)}
 </head>
 <body>
 <main id="app"></main>
+<style>#vol:not([hidden]){display:block}</style>
+<label id="vol" hidden style="max-width:520px;margin:auto;padding:0 16px 24px">Volume
+  <input id="volume" type="range" min="0" max="100" style="padding:0;accent-color:#ffd23f">
+</label>
 <script>
 const CLIENT_ID = '093cb9f2a24a47ea93af4e9c40d841a1';
 let RODADAS = 10;  // valor inicial, dá pra mudar na sala
@@ -72,9 +76,16 @@ const minhasMusicas = async () => (await api('/me/top/tracks?limit=30&time_range
 /* ---------- som (roda em cada aparelho) ---------- */
 function criarPlayer(aoPronto, aoFalhar) {
   let feito = false;
+  let v = 40;
+  try { v = Number(localStorage.volume ?? 40); } catch {}
+  volume.value = v;
+  volume.oninput = () => {
+    player?.setVolume(volume.value / 100);
+    try { localStorage.volume = volume.value; } catch {}
+  };
   window.onSpotifyWebPlaybackSDKReady = () => {
-    player = new Spotify.Player({ name: 'De quem é essa?', getOAuthToken: async cb => { await api('/me'); cb(token.access_token); } });
-    player.addListener('ready', e => { device = e.device_id; if (!feito) { feito = true; aoPronto(); } });
+    player = new Spotify.Player({ name: 'De quem é essa?', volume: v / 100, getOAuthToken: async cb => { await api('/me'); cb(token.access_token); } });
+    player.addListener('ready', e => { device = e.device_id; vol.hidden = false; if (!feito) { feito = true; aoPronto(); } });
     for (const ev of ['initialization_error', 'authentication_error', 'account_error'])
       player.addListener(ev, e => { if (!feito) { feito = true; aoFalhar(e.message); } });
     player.addListener('autoplay_failed', () => {
