@@ -12,7 +12,7 @@ A party game where a song plays and everyone tries to guess whose it is. The son
 4. The host chooses the number of rounds and clicks **Começar** (start).
 5. Once everyone has voted, the song's owner and the scoreboard appear on every screen.
 
-A correct guess is worth 1 point. The owner of the song scores nothing that round.
+A correct guess is worth 1 point, including for the owner of the song.
 
 ## Requirements
 

@@ -175,7 +175,7 @@ async function proxima() {
 }
 // tela de resultado, igual no PC e nos celulares
 const resultado = r => `<div class="disco parado"><b>!</b></div><h2>${esc(r.donos)}</h2><p>${esc(r.musica)}</p>
-  <p>${r.placar.map(([nome, pontos]) => `${esc(nome)}: ${+pontos}`).join('<br>')}</p>`;
+  <p>${r.placar.map(([nome, pontos, acertou]) => `${acertou ? '✅' : '❌'} ${esc(nome)}: ${+pontos}`).join('<br>')}</p>`;
 function placarVotos() {
   const votaram = esperados.filter(id => jogadores[id].voto).length;
   n.textContent = `${votaram} de ${esperados.length} votaram`;
@@ -185,11 +185,11 @@ function revelar() {
   if (fase !== 'voto') return;
   fase = 'revelar'; player.pause();
   for (const [id, j] of Object.entries(jogadores))
-    if (!atual.donos.includes(id) && atual.donos.includes(j.voto)) j.pontos++;
+    if (atual.donos.includes(j.voto)) j.pontos++;
   const r = {
     donos: atual.donos.map(id => jogadores[id].nome).join(' e '),
     musica: `${atual.nome}, de ${atual.artista}`,
-    placar: Object.values(jogadores).sort((a, b) => b.pontos - a.pontos).map(j => [j.nome, j.pontos])
+    placar: Object.values(jogadores).sort((a, b) => b.pontos - a.pontos).map(j => [j.nome, j.pontos, atual.donos.includes(j.voto)])
   };
   const fim = rodada >= deck.length;
   tela(resultado(r) + `<button id="prox">${fim ? 'Jogar de novo' : 'Próxima música'}</button>`);
