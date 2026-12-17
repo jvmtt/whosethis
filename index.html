@@ -67,6 +67,28 @@ async function api(path, opt = {}) {
 const minhasMusicas = async () => (await api('/me/top/tracks?limit=30&time_range=medium_term'))
   .items.map(t => ({ uri: t.uri, nome: t.name, artista: t.artists.map(a => a.name).join(', ') }));
 
+/* ---------- som (roda em cada aparelho) ---------- */
+function criarPlayer(aoPronto, aoFalhar) {
+  let feito = false;
+  window.onSpotifyWebPlaybackSDKReady = () => {
+    player = new Spotify.Player({ name: 'De quem é essa?', getOAuthToken: async cb => { await api('/me'); cb(token.access_token); } });
+    player.addListener('ready', e => { device = e.device_id; if (!feito) { feito = true; aoPronto(); } });
+    for (const ev of ['initialization_error', 'authentication_error', 'account_error'])
+      player.addListener(ev, e => { if (!feito) { feito = true; aoFalhar(e.message); } });
+    player.addListener('autoplay_failed', () => {
+      const b = document.createElement('button');
+      b.textContent = 'Tocar o som';
+      b.onclick = () => { player.activateElement(); player.resume(); b.remove(); };
+      app.append(b);
+    });
+    player.connect();
+  };
+  const s = document.createElement('script');
+  s.src = 'https://sdk.scdn.co/spotify-player.js';
+  document.body.append(s);
+}
+const tocar = uri => api('/me/player/play?device_id=' + device, { method: 'PUT', body: JSON.stringify({ uris: [uri], position_ms: 30000 }) });
+
 /* ---------- anfitrião ---------- */
 const jogadores = {};   // id -> {nome, pontos, musicas, conn, voto}
 let deck = [], rodada = 0, atual, device, player, fase = 'lobby', codigo;
@@ -75,15 +97,7 @@ async function iniciarHost() {
   tela('<p>Carregando suas músicas...</p>');
   const me = await api('/me');
   jogadores.host = { nome: me.display_name || 'Anfitrião', pontos: 0, musicas: await minhasMusicas() };
-  window.onSpotifyWebPlaybackSDKReady = () => {
-    player = new Spotify.Player({ name: 'De quem é essa?', getOAuthToken: async cb => { await api('/me'); cb(token.access_token); } });
-    player.addListener('ready', e => { device = e.device_id; lobby(); });
-    player.addListener('account_error', () => tela('<p>O anfitrião precisa ter Spotify Premium.</p>'));
-    player.connect();
-  };
-  const s = document.createElement('script');
-  s.src = 'https://sdk.scdn.co/spotify-player.js';
-  document.body.append(s);
+  criarPlayer(lobby, msg => tela(`<p>O som não iniciou: ${esc(msg)}</p>`));
   codigo = Math.random().toString(36).slice(2, 6).toUpperCase();
   const peer = new Peer('dqe-' + codigo);
   peer.on('connection', conn => conn.on('data', m => receber(conn, m)));
@@ -131,13 +145,13 @@ const opcoes = () => Object.entries(jogadores).filter(([, j]) => j.musicas.lengt
 async function proxima() {
   atual = deck[rodada++]; fase = 'voto';
   Object.values(jogadores).forEach(j => delete j.voto);
-  enviar({ tipo: 'votar', opcoes: opcoes() });
+  enviar({ tipo: 'votar', opcoes: opcoes(), uri: atual.uri });
   tela(`<p>Música ${rodada} de ${deck.length}</p><div class="disco"><b>?</b></div><p id="n"></p>
     <p>Seu palpite:</p><div id="ops"></div><button id="rev" class="alt">Revelar</button>`);
   botoes(ops, opcoes(), id => jogadores.host.voto = id);
   rev.onclick = revelar;
   placarVotos();
-  await api('/me/player/play?device_id=' + device, { method: 'PUT', body: JSON.stringify({ uris: [atual.uri], position_ms: 30000 }) });
+  await tocar(atual.uri);
 }
 function placarVotos() {
   const convidados = Object.values(jogadores).filter(j => j.conn);
@@ -166,6 +180,17 @@ function botoes(el, lista, escolher) {
 
 /* ---------- convidado (celular) ---------- */
 function entrar(musicas) {
+  if (!token) return conectar(musicas);
+  tela('<p>Preparando o som...</p>');
+  criarPlayer(() => {
+    tela('<button id="som">Ativar som e entrar</button>');
+    som.onclick = () => { player.activateElement(); conectar(musicas); };
+  }, msg => {
+    tela(`<p>Este navegador não tocou o som: ${esc(msg)}</p><button id="sem">Entrar sem som</button>`);
+    sem.onclick = () => conectar(musicas);
+  });
+}
+function conectar(musicas) {
   const nome = sessionStorage.nome || 'Sem nome';
   tela('<p>Conectando...</p>');
   const peer = new Peer();
@@ -173,9 +198,10 @@ function entrar(musicas) {
     const c = peer.connect('dqe-' + sessionStorage.room, { reliable: true });
     c.on('open', () => c.send({ tipo: 'entrar', nome, musicas }));
     c.on('data', m => {
-      if (m.tipo === 'espera') return tela(`<p>${esc(nome)}, olhe para a tela principal.</p>`);
+      if (m.tipo === 'espera') { player?.pause(); return tela(`<p>${esc(nome)}, olhe para a tela principal.</p>`); }
       tela('<p>De quem é?</p><div id="ops"></div>');
       botoes(ops, m.opcoes, id => c.send({ tipo: 'voto', id }));
+      if (device) tocar(m.uri).catch(e => app.insertAdjacentHTML('beforeend', `<p>${esc(e.message)}</p>`));
     });
     c.on('close', () => tela('<p>A sala fechou. Peça o link novo.</p>'));
   });
